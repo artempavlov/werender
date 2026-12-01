@@ -130,6 +130,19 @@ class TaskScheduler:
         self._assignments += 1
         self._last_assignment[worker_id] = self._assignments
 
+    def eligible_capabilities(self, worker_id: str, worker_info: "WorkerInfo", job: RenderJob,
+                              requirements: Optional[JobRequirements] = None) -> Optional[WorkerCapabilities]:
+        """Return the capabilities used for ranking, or None if this worker cannot run the job."""
+        caps = self._worker_info_to_capabilities(worker_id, worker_info)
+        requirements = requirements or job
+        if not caps.can_handle_job(job)[0]:
+            return None
+        if requirements.requires_gpu and caps.gpu_name.strip().casefold() in {"", "none", "cpu", "n/a", "unknown"}:
+            return None
+        if requirements.min_memory_gb and (caps.ram_gb or 0) < requirements.min_memory_gb:
+            return None
+        return caps if requirements.worker_tags.issubset(caps.tags) else None
+
     def select_worker(
         self,
         task: FrameTask,
@@ -155,25 +168,9 @@ class TaskScheduler:
         # Filter workers by capabilities
         available_workers = []
         for worker_id, worker_info in workers.items():
-            # Convert WorkerInfo to WorkerCapabilities
-            capabilities = self._worker_info_to_capabilities(worker_id, worker_info)
-            
-            # Check if worker can handle the job
-            can_handle, reason = capabilities.can_handle_job(job)
-            if not can_handle:
-                continue
-
-            # Check job requirements if provided
-            requirements = job_requirements or job
-            gpu = capabilities.gpu_name.strip().casefold()
-            if requirements.requires_gpu and gpu in {"", "none", "cpu", "n/a", "unknown"}:
-                continue
-            if requirements.min_memory_gb and (capabilities.ram_gb or 0) < requirements.min_memory_gb:
-                continue
-            if not requirements.worker_tags.issubset(capabilities.tags):
-                continue
-
-            available_workers.append((worker_id, capabilities))
+            capabilities = self.eligible_capabilities(worker_id, worker_info, job, job_requirements)
+            if capabilities is not None:
+                available_workers.append((worker_id, capabilities))
 
         if not available_workers:
             return None

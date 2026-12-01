@@ -48,6 +48,20 @@ async def test_queue_move_swaps_live_neighbors_and_controls_assignment_after_res
         assert response.json()["job_id"] == c
 
 
+async def test_lower_job_cannot_jump_a_higher_compatible_job(client, server):
+    for worker in ('a', 'b'):
+        assert (await request_task(client, server, worker)).status_code == 204
+    response = await client.post('/api/resources/workers/b/limits', headers=auth(server), json={'tags': ['special']})
+    assert response.status_code == 200
+    high, low = [(await create(client, server, end=1, name=name)).json()['job_id'] for name in ('high', 'low')]
+    server.jobs[low].worker_tags = {'special'}
+    for job_id in (high, low):
+        assert (await client.post(f'/api/jobs/{job_id}/start', headers=auth(server))).status_code == 200
+    assert (await request_task(client, server, 'b')).status_code == 204  # a is preferred for the top job
+    assert (await request_task(client, server, 'a')).json()['job_id'] == high
+    assert (await request_task(client, server, 'b')).json()['job_id'] == low
+
+
 async def test_job_metrics_and_event_history_follow_worker_lifecycle(client, server):
     job_id = (await create(client, server, end=6)).json()["job_id"]
     url = f"/api/jobs/{job_id}"

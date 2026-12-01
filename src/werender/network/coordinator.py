@@ -537,6 +537,12 @@ class CoordinatorServer:
                 job_requirements=job_requirements,
             )
 
+            # Wait for the preferred peer rather than leapfrogging a higher job
+            # this caller could run. Incompatible workers may still try lower jobs.
+            if (selected_worker is not None and selected_worker != worker_id
+                    and self.scheduler.eligible_capabilities(worker_id, worker_info, job, job_requirements)):
+                break
+
             if selected_worker == worker_id:
                 # Legacy jobs may not have a hash persisted yet. Prepare once,
                 # outside the event loop, then check the original queue and lease.
