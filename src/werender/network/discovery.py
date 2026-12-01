@@ -85,11 +85,11 @@ class DiscoveryService:
         self._event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._generation = 0
 
-    def start(self) -> None:
+    def start(self, owner_loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         with self._lifecycle_lock:
             if self.zeroconf is None:
                 try:
-                    self._event_loop = asyncio.get_running_loop()
+                    self._event_loop = owner_loop or asyncio.get_running_loop()
                 except RuntimeError:
                     self._event_loop = None
                 self._start_sync()

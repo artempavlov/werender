@@ -224,7 +224,8 @@ class CoordinatorServer:
         if not getattr(self, "direct_only", False):
             self.discovery.on_discovery = self._on_worker_discovered
             self.discovery.on_removal = self._on_worker_removed
-            self.discovery.start()
+            # Zeroconf's synchronous register/unregister must not run on its event loop.
+            await asyncio.to_thread(self.discovery.start, asyncio.get_running_loop())
         self._background_tasks = [asyncio.create_task(self._health_check_loop())]
 
     async def _on_shutdown(self) -> None:
@@ -233,7 +234,7 @@ class CoordinatorServer:
             task.cancel()
         await asyncio.gather(*self._background_tasks, return_exceptions=True)
         if not getattr(self, "direct_only", False):
-            self.discovery.stop()
+            await asyncio.to_thread(self.discovery.stop)
 
     def _load_persisted_data(self) -> None:
         """Restore existing schema rows, reconstructing frames omitted by older releases."""

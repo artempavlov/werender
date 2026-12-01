@@ -1,5 +1,6 @@
 """Comprehensive tests for discovery service."""
 
+import asyncio
 import time
 from zeroconf import ServiceStateChange
 from unittest.mock import MagicMock, Mock, patch
@@ -7,6 +8,29 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 
 from werender.network.discovery import DiscoveryService, NodeInfo
+
+
+@pytest.mark.asyncio
+async def test_discovery_registers_off_loop_but_notifies_owner(monkeypatch):
+    from werender.network.worker import WorkerNode
+
+    worker = WorkerNode.__new__(WorkerNode)
+    worker.discovery = DiscoveryService("worker", 8421, "test", {})
+    loop = asyncio.get_running_loop()
+    started = []
+
+    def register():
+        with pytest.raises(RuntimeError):  # Sync Zeroconf must own its own I/O loop.
+            asyncio.get_running_loop()
+        started.append(worker.discovery._event_loop)
+
+    async def no_tasks():
+        pass
+
+    monkeypatch.setattr(worker.discovery, "_start_sync", register)
+    monkeypatch.setattr(worker, "_worker_loop", no_tasks)
+    await worker._discovery_loop()
+    assert started == [loop]
 
 
 class TestNodeInfo:

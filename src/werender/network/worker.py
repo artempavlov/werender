@@ -225,12 +225,12 @@ class WorkerNode:
         self.discovery.on_discovery = self._on_coordinator_discovered
         self.discovery.on_removal = self._on_coordinator_removed
         try:
-            self.discovery.start()
+            await asyncio.to_thread(self.discovery.start, asyncio.get_running_loop())
             await self._worker_loop()
         finally:
             self.discovery.on_discovery = None
             self.discovery.on_removal = None
-            self.discovery.stop()
+            await asyncio.to_thread(self.discovery.stop)
             self.coordinator = None
             self.is_synced = False
 
