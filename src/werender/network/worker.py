@@ -320,7 +320,8 @@ class WorkerNode:
                 await self._report_task_failure(task_data, "Failed to download blend file", base_url=base_url)
                 return
 
-            with tempfile.TemporaryDirectory(prefix="frame-", dir=self.temp_dir) as directory:
+            frame_root = os.environ.get("WERENDER_FRAME_DIR") or self.temp_dir
+            with tempfile.TemporaryDirectory(prefix="frame-", dir=frame_root) as directory:
                 self.bandwidth_manager.set_rendering_state(True)
                 try:
                     result = await asyncio.to_thread(
@@ -372,7 +373,8 @@ class WorkerNode:
         try:
             new_file_hasher(file_hash)  # Validate before using the digest as a filename.
             file_hash = file_hash.lower()
-            blend_dir = self.temp_dir / "blend_files"
+            cache_root = os.environ.get("WERENDER_BLEND_CACHE_DIR")
+            blend_dir = Path(cache_root).resolve() if cache_root else self.temp_dir / "blend_files"
             blend_dir.mkdir(exist_ok=True)
             local_path = blend_dir / f"{file_hash}.blend"
             if local_path.exists():
