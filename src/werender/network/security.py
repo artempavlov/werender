@@ -4,7 +4,7 @@ import gzip
 import hashlib
 import re
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import BinaryIO, Optional, Tuple
 
 
 def new_file_hasher(expected_hash: str):
@@ -18,10 +18,15 @@ def new_file_hasher(expected_hash: str):
 
 
 def matches_file_hash(path: Path, expected_hash: str) -> bool:
-    digest = new_file_hasher(expected_hash)
     with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
+        return matches_stream_hash(source, expected_hash)
+
+
+def matches_stream_hash(source: BinaryIO, expected_hash: str) -> bool:
+    """Hash an already-open file so callers can check that exact file's identity."""
+    digest = new_file_hasher(expected_hash)
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        digest.update(block)
     return digest.hexdigest() == expected_hash.lower()
 
 

@@ -4,8 +4,10 @@ import asyncio
 import mimetypes
 import os
 import ssl
+import stat
 import tempfile
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, Set
 from urllib.parse import quote
@@ -21,13 +23,46 @@ from werender.network.transfer import (
     TransferPriority,
 )
 from werender.network.chunked_transfer import ChunkedTransfer
-from werender.network.security import matches_file_hash, new_file_hasher
+from werender.network.security import matches_file_hash, matches_stream_hash, new_file_hasher
 from werender.network.sync import addons_manifest_hash
 
 CHUNKED_THRESHOLD = 50 * 1024 * 1024
 HEARTBEAT_INTERVAL = 8
 DOWNLOAD_TIMEOUT = 20 * 60
 TASK_REPORT_TIMEOUT = 180
+VERIFIED_BLEND_CACHE_LIMIT = 128
+
+_FileStamp = tuple[int, int, int, int, int]
+
+
+def _file_stamp(info: os.stat_result) -> _FileStamp | None:
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _path_stamp(path: Path) -> _FileStamp | None:
+    try:
+        return _file_stamp(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+def _verify_blend_file(path: Path, digest: str, stamp: _FileStamp) -> bool:
+    def opener(name, flags):
+        # A shared cache entry might have been swapped since lstat(). Never
+        # follow a symlink or block opening a FIFO on platforms with these flags.
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    try:
+        with open(path, "rb", opener=opener) as source:
+            return (
+                _file_stamp(os.fstat(source.fileno())) == stamp
+                and matches_stream_hash(source, digest)
+                and _file_stamp(os.fstat(source.fileno())) == stamp
+            )
+    except FileNotFoundError:
+        return False
 
 
 def _https_config(url: str, cert: str | None, key: str | None, ca: str | None):
@@ -105,6 +140,7 @@ class WorkerNode:
         self.coordinator: Optional[NodeInfo] = None
         self._workspace = tempfile.TemporaryDirectory(prefix="werender-worker-")
         self.temp_dir = Path(self._workspace.name)
+        self._verified_blends: OrderedDict[Path, _FileStamp] = OrderedDict()
         
         # Sync state
         self.config_dir = Path.home() / ".werender"
@@ -353,6 +389,30 @@ class WorkerNode:
                 heartbeat.cancel()
                 await asyncio.gather(heartbeat, return_exceptions=True)
 
+    def _remember_verified_blend(self, path: Path, stamp: _FileStamp) -> None:
+        # Windows st_ctime is creation time, not change time. Rehash if the
+        # platform or filesystem does not provide a usable inode/change stamp.
+        if os.name == "posix" and stamp[1] and stamp[4]:
+            self._verified_blends[path] = stamp
+            self._verified_blends.move_to_end(path)
+            if len(self._verified_blends) > VERIFIED_BLEND_CACHE_LIMIT:
+                self._verified_blends.popitem(last=False)
+
+    async def _has_verified_blend(self, path: Path, digest: str) -> bool:
+        stamp = _path_stamp(path)
+        if stamp is not None and self._verified_blends.get(path) == stamp:
+            self._verified_blends.move_to_end(path)
+            return True
+        self._verified_blends.pop(path, None)
+        if stamp is None or not await asyncio.to_thread(_verify_blend_file, path, digest, stamp):
+            return False
+        # Check the pathname after hashing the descriptor, not just before.
+        # This cannot protect against untrusted writes after we hand off the path.
+        if _path_stamp(path) != stamp:
+            return False
+        self._remember_verified_blend(path, stamp)
+        return True
+
     async def _download_blend_file(
         self,
         base_url: str,
@@ -377,29 +437,41 @@ class WorkerNode:
             blend_dir = Path(cache_root).resolve() if cache_root else self.temp_dir / "blend_files"
             blend_dir.mkdir(exist_ok=True)
             local_path = blend_dir / f"{file_hash}.blend"
-            if local_path.exists():
-                if await asyncio.to_thread(matches_file_hash, local_path, file_hash):
-                    return local_path
-                local_path.unlink()
+            if await self._has_verified_blend(local_path, file_hash):
+                return local_path
+            # Leave an invalid entry alone until atomic publication; unlinking
+            # it now could remove another worker's newly published valid file.
 
             headers = {"X-API-Key": self.api_key}
             url = f"{base_url}/api/jobs/{job_id}/blend"
             chunked = ChunkedTransfer(url, local_path)
             file_size = await chunked.get_file_size(self.http_client, headers)
+            downloaded = False
             if file_size > CHUNKED_THRESHOLD:
                 try:
-                    if await asyncio.wait_for(chunked.download(
+                    downloaded = await asyncio.wait_for(chunked.download(
                         self.http_client, headers, expected_hash=file_hash, total_size=file_size
-                    ), timeout=DOWNLOAD_TIMEOUT):
-                        return local_path
+                    ), timeout=DOWNLOAD_TIMEOUT)
                 except asyncio.TimeoutError:
                     pass
-                print("⚠️ Ranged download failed; trying one full download")
+                if not downloaded:
+                    print("⚠️ Ranged download failed; trying one full download")
 
-            await asyncio.wait_for(self.transfer_optimizer.download_file(
-                self.http_client, url, local_path, priority=TransferPriority.HIGH,
-                headers=headers, expected_hash=file_hash, expected_size=file_size or None,
-            ), timeout=DOWNLOAD_TIMEOUT)
+            if not downloaded:
+                await asyncio.wait_for(self.transfer_optimizer.download_file(
+                    self.http_client, url, local_path, priority=TransferPriority.HIGH,
+                    headers=headers, expected_hash=file_hash, expected_size=file_size or None,
+                ), timeout=DOWNLOAD_TIMEOUT)
+            if cache_root:
+                # Both transfers verified their staging files, but a shared
+                # pathname could have been replaced since publication.
+                if not await self._has_verified_blend(local_path, file_hash):
+                    raise ValueError("Shared blend cache changed after download")
+            else:
+                stamp = _path_stamp(local_path)
+                if stamp is None:
+                    raise ValueError("Downloaded blend file is missing")
+                self._remember_verified_blend(local_path, stamp)
             return local_path
         except (OSError, ValueError, httpx.HTTPError, asyncio.TimeoutError) as e:
             print(f"❌ Error downloading blend file: {e}")

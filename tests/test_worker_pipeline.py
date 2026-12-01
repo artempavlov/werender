@@ -3,7 +3,9 @@
 import asyncio
 import hashlib
 import ipaddress
+import os
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -12,6 +14,7 @@ import pytest
 from zeroconf import ServiceInfo, ServiceStateChange
 
 from werender.core.blender import BlenderRenderer, RenderResult
+from werender.network import worker as worker_module
 from werender.network.chunked_transfer import ChunkedTransfer
 from werender.network.discovery import SERVICE_TYPE, DiscoveryService, NodeInfo
 from werender.network.transfer import TransferOptimizer
@@ -57,9 +60,11 @@ async def test_range_validates_response_and_digest(tmp_path, mode):
 
 
 @pytest.fixture
-def protocol_worker(tmp_path):
+def protocol_worker(tmp_path, monkeypatch):
+    monkeypatch.delenv("WERENDER_BLEND_CACHE_DIR", raising=False)
     worker = WorkerNode.__new__(WorkerNode)
     worker.temp_dir = tmp_path
+    worker._verified_blends = OrderedDict()
     worker.api_key = "key"
     worker.transfer_optimizer = TransferOptimizer()
     worker.bandwidth_manager = worker.transfer_optimizer.bandwidth_manager
@@ -87,7 +92,7 @@ async def test_cache_rechecked_then_falls_back_once(protocol_worker, tmp_path, m
 
     def respond(request):
         requests.append((request.method, "range" in request.headers))
-        assert not destination.exists()
+        assert destination.read_bytes() == b"corrupt old cache"
         return httpx.Response(200, headers={"Content-Length": str(len(DATA))}, content=DATA)
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as worker.http_client:
@@ -95,6 +100,156 @@ async def test_cache_rechecked_then_falls_back_once(protocol_worker, tmp_path, m
         assert destination.read_bytes() == DATA
         assert await worker._download_blend_file("http://test", "job2", digest) == destination
     assert requests == [("HEAD", False), ("GET", True), ("GET", False)]
+
+
+@pytest.fixture
+def cache_hashes(monkeypatch):
+    checksum = Mock(wraps=worker_module.matches_stream_hash)
+    monkeypatch.setattr(worker_module, "matches_stream_hash", checksum)
+    return checksum
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file change time")
+@pytest.mark.parametrize("mutation", ["rewrite", "replace", "remove"])
+async def test_verified_cache_reuses_only_unchanged_files(protocol_worker, cache_hashes, mutation):
+    worker = protocol_worker
+    digest = hashlib.sha256(DATA).hexdigest()
+    destination = worker.temp_dir / "blend_files" / f"{digest}.blend"
+    destination.parent.mkdir()
+    destination.write_bytes(DATA)
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        return httpx.Response(200, content=DATA)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as worker.http_client:
+        assert await worker._download_blend_file("http://test", "job1", digest.upper()) == destination
+        assert await worker._download_blend_file("http://test", "job2", digest) == destination
+        assert cache_hashes.call_count == 1
+        assert requests == []
+        original = destination.stat()
+        if mutation == "remove":
+            destination.unlink()
+        else:
+            pending = destination if mutation == "rewrite" else destination.with_suffix(".pending")
+            pending.write_bytes(DATA[::-1])
+            os.utime(pending, ns=(original.st_atime_ns, original.st_mtime_ns))
+            if mutation == "replace":
+                pending.replace(destination)
+            changed = destination.stat()
+            assert (changed.st_size, changed.st_mtime_ns) == (original.st_size, original.st_mtime_ns)
+            if mutation == "replace":
+                assert changed.st_ino != original.st_ino
+            else:
+                assert changed.st_ctime_ns != original.st_ctime_ns
+
+        assert await worker._download_blend_file("http://test", "job3", digest) == destination
+        assert destination.read_bytes() == DATA
+        assert await worker._download_blend_file("http://test", "job4", digest) == destination
+    assert requests == ["HEAD", "GET"]
+    assert cache_hashes.call_count == (1 if mutation == "remove" else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file change time")
+async def test_verified_blend_cache_evicts_least_recently_used(protocol_worker, cache_hashes, monkeypatch):
+    worker = protocol_worker
+    monkeypatch.setattr(worker_module, "VERIFIED_BLEND_CACHE_LIMIT", 2)
+    root = worker.temp_dir / "blend_files"
+    root.mkdir()
+    digests = []
+    for data in (b"a", b"b", b"c"):
+        digest = hashlib.sha256(data).hexdigest()
+        (root / f"{digest}.blend").write_bytes(data)
+        digests.append(digest)
+
+    for index in (0, 1, 0, 2, 0, 1):
+        digest = digests[index]
+        assert await worker._download_blend_file("http://test", "job", digest) == root / f"{digest}.blend"
+    assert cache_hashes.call_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file change time")
+async def test_shared_download_is_verified_once_then_reused(protocol_worker, cache_hashes, tmp_path, monkeypatch):
+    worker = protocol_worker
+    monkeypatch.setenv("WERENDER_BLEND_CACHE_DIR", str(tmp_path))
+    digest = hashlib.sha256(DATA).hexdigest()
+    destination = tmp_path / f"{digest}.blend"
+    requests = []
+
+    def respond(request):
+        requests.append(request.method)
+        return httpx.Response(200, content=DATA)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as worker.http_client:
+        assert await worker._download_blend_file("http://test", "job1", digest) == destination
+        assert await worker._download_blend_file("http://test", "job2", digest) == destination
+    assert requests == ["HEAD", "GET"]
+    assert cache_hashes.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="Replacing an open file requires POSIX semantics")
+async def test_shared_cache_replacement_after_hash_is_not_trusted(protocol_worker, tmp_path, monkeypatch):
+    worker = protocol_worker
+    monkeypatch.setenv("WERENDER_BLEND_CACHE_DIR", str(tmp_path))
+    digest = hashlib.sha256(DATA).hexdigest()
+    destination = tmp_path / f"{digest}.blend"
+    destination.write_bytes(DATA)
+    replacement = tmp_path / "racer.blend"
+    replacement.write_bytes(DATA[::-1])
+    verify = worker_module._verify_blend_file
+
+    def swap_after_hash(*args):
+        assert verify(*args)
+        replacement.replace(destination)
+        return True
+
+    monkeypatch.setattr(worker_module, "_verify_blend_file", swap_after_hash)
+
+    def respond(request):
+        assert destination.read_bytes() == DATA[::-1]  # No stale unlink of the racing writer's file.
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as worker.http_client:
+        assert await worker._download_blend_file("http://test", "job", digest) is None
+    assert destination.read_bytes() == DATA[::-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ranged", [False, True])
+async def test_worker_checks_shared_path_replaced_after_verified_download(protocol_worker, tmp_path, monkeypatch, ranged):
+    worker = protocol_worker
+    monkeypatch.setenv("WERENDER_BLEND_CACHE_DIR", str(tmp_path))
+    if ranged:
+        monkeypatch.setattr(worker_module, "CHUNKED_THRESHOLD", 1)
+    digest = hashlib.sha256(DATA).hexdigest()
+    destination = tmp_path / f"{digest}.blend"
+    replacement = tmp_path / "racer.blend"
+    replacement.write_bytes(DATA[::-1])
+    original_replace = Path.replace
+
+    def publish_with_race(source, target):
+        result = original_replace(source, target)
+        if target == destination:
+            assert destination.read_bytes() == DATA
+            original_replace(replacement, destination)
+        return result
+
+    monkeypatch.setattr(Path, "replace", publish_with_race)
+
+    def respond(request):
+        if ranged and request.method == "GET":
+            assert request.headers["Range"] == f"bytes=0-{len(DATA) - 1}"
+            return httpx.Response(206, headers={"Content-Range": f"bytes 0-{len(DATA) - 1}/{len(DATA)}"}, content=DATA)
+        return httpx.Response(200, content=DATA)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as worker.http_client:
+        assert await worker._download_blend_file("http://test", "job", digest) is None
+    assert destination.read_bytes() == DATA[::-1]
 
 
 @pytest.mark.asyncio
