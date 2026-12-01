@@ -101,14 +101,15 @@ class FrameTask(BaseModel):
         self.completed_at = datetime.now()
         self.error_message = error
 
-    def reset(self) -> None:
+    def reset(self, *, preserve_error: bool = False) -> None:
         """Reset task to pending state (for re-queue)."""
         self.status = TaskStatus.PENDING
         self.assigned_worker = None
         self.assigned_at = None
         self.started_at = None
         self.completed_at = None
-        self.error_message = None
+        if not preserve_error:
+            self.error_message = None
         self.output_file = None
         self.render_time_seconds = None
 
@@ -184,6 +185,9 @@ class RenderJob(BaseModel):
     # Enhanced job management features
     priority: int = Field(default=5, ge=1, le=10)
     """Job priority (1-10, higher is more urgent)."""
+
+    queue_order: Optional[str] = Field(default=None, exclude=True)
+    """Persisted queue-slot tie-breaker; unset slots start in creation order."""
 
     requires_gpu: bool = False
     """Whether this job requires GPU acceleration."""

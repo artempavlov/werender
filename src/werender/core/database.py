@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Optional, Dict, List, Any
 from contextlib import contextmanager, nullcontext
 
+JOB_EVENT_LIMIT = 100
+
 
 class JobStatus(str, Enum):
     """Job status enumeration."""
@@ -89,9 +91,24 @@ class Database:
                     completed_at TIMESTAMP,
                     blender_version TEXT,
                     metadata TEXT,
-                    output_dir TEXT
+                    output_dir TEXT,
+                    queue_order TEXT
                 )
             """)
+
+            columns = {row[1] for row in cursor.execute("PRAGMA table_info(jobs)")}
+            if "queue_order" not in columns:
+                cursor.execute("ALTER TABLE jobs ADD COLUMN queue_order TEXT")
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS job_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                    timestamp TEXT NOT NULL,
+                    message TEXT NOT NULL
+                )
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_job_events_job ON job_events(job_id, id)")
 
             # Tasks (frames) table
             cursor.execute("""
@@ -201,15 +218,15 @@ class Database:
                 INSERT INTO jobs (
                     id, name, blend_file_path, packed_file_path, blend_file_hash,
                     frame_start, frame_end, status, priority, created_at,
-                    started_at, completed_at, blender_version, metadata, output_dir
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    started_at, completed_at, blender_version, metadata, output_dir, queue_order
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET name=excluded.name,
                     blend_file_path=excluded.blend_file_path, packed_file_path=excluded.packed_file_path,
                     blend_file_hash=excluded.blend_file_hash, frame_start=excluded.frame_start,
                     frame_end=excluded.frame_end, status=excluded.status, priority=excluded.priority,
                     created_at=excluded.created_at, started_at=excluded.started_at,
                     completed_at=excluded.completed_at, blender_version=excluded.blender_version,
-                    metadata=excluded.metadata, output_dir=excluded.output_dir
+                    metadata=excluded.metadata, output_dir=excluded.output_dir, queue_order=excluded.queue_order
             """, (
                 job_data["id"],
                 job_data.get("name", ""),
@@ -226,9 +243,10 @@ class Database:
                 job_data.get("blender_version"),
                 metadata_json,
                 str(job_data.get("output_dir", "")) if job_data.get("output_dir") else None,
+                job_data.get("queue_order"),
             ))
 
-    def save_job_state(self, job_data, tasks, *, replace_tasks=False) -> None:
+    def save_job_state(self, job_data, tasks, *, replace_tasks=False, events=()) -> None:
         """Commit job status and the corresponding frame changes together."""
         with self._get_connection() as conn:
             self.save_job(job_data, connection=conn)
@@ -236,6 +254,33 @@ class Database:
                 conn.execute("DELETE FROM tasks WHERE job_id = ?", (job_data["id"],))
             for task in tasks:
                 self.save_task(task, connection=conn)
+            if events:
+                self._record_job_events(conn, job_data["id"], events)
+
+    def swap_queue_slots(self, updates) -> None:
+        """Persist both sides of a queue move in a single transaction."""
+        with self._get_connection() as conn:
+            for job_id, priority, queue_order, message in updates:
+                conn.execute("UPDATE jobs SET priority = ?, queue_order = ? WHERE id = ?",
+                             (priority, queue_order, job_id))
+                self._record_job_events(conn, job_id, [message])
+
+    @staticmethod
+    def _record_job_events(conn, job_id: str, messages) -> None:
+        timestamp = datetime.now().astimezone().isoformat()
+        conn.executemany("INSERT INTO job_events(job_id, timestamp, message) VALUES (?, ?, ?)",
+                         [(job_id, timestamp, message) for message in messages[-JOB_EVENT_LIMIT:]])
+        conn.execute("""
+            DELETE FROM job_events WHERE job_id = ? AND id <= (
+                SELECT id FROM job_events WHERE job_id = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+            )
+        """, (job_id, job_id, JOB_EVENT_LIMIT))
+
+    def get_job_events(self, job_id: str) -> list[dict]:
+        with self._get_connection() as conn:
+            rows = conn.execute("SELECT id, timestamp, message FROM job_events WHERE job_id = ? ORDER BY id DESC",
+                                (job_id,))
+            return [dict(row) for row in rows]
 
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -348,6 +393,10 @@ class Database:
         """
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE workers SET current_task_id = NULL
+                WHERE current_task_id IN (SELECT id FROM tasks WHERE job_id = ?)
+            """, (job_id,))
             cursor.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
     # ========== Task Methods ==========

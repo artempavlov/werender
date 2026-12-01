@@ -5,21 +5,23 @@ from contextlib import asynccontextmanager
 import hashlib
 import json
 import math
+import os
 import shutil
 import sqlite3
+import stat
 import struct
 import time
 import zlib
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Depends, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from werender.core.blender import BlenderRenderer
 from werender.core.job import (
@@ -37,6 +39,7 @@ from werender.core.database import Database
 ACTIVE_TASKS = {TaskStatus.ASSIGNED, TaskStatus.RENDERING}
 TERMINAL_JOBS = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
 WORKER_TIMEOUT = 30
+MAX_RESULT_BYTES = 256 * 1024 * 1024
 
 
 
@@ -59,6 +62,30 @@ class UpdateJobRequest(BaseModel):
 
     start_frame: Optional[int] = None
     end_frame: Optional[int] = None
+    name: Optional[str] = Field(default=None, max_length=255)
+    priority: Optional[int] = Field(default=None, ge=1, le=10, strict=True)
+
+    @field_validator("name")
+    @classmethod
+    def nonblank_name(cls, name):
+        if name is not None and not name.strip():
+            raise ValueError("Job name cannot be blank")
+        return name.strip() if name is not None else None
+
+
+class MoveJobRequest(BaseModel):
+    direction: Literal["up", "down"]
+
+
+class PreviewResponse(StreamingResponse):
+    def __init__(self, reader):
+        self.reader = reader
+        super().__init__(iter(lambda: reader.read(64 * 1024), b""), media_type="image/png",
+                         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+    async def __call__(self, scope, receive, send):
+        with self.reader:
+            await super().__call__(scope, receive, send)
 
 
 class CoordinatorServer:
@@ -94,6 +121,7 @@ class CoordinatorServer:
 
         self._background_tasks: list[asyncio.Task] = []
         self._preparing_jobs: set[str] = set()
+        self._preparing_dependencies: dict[str, set[str]] = {}
         self._pack_lock = asyncio.Lock()
 
         # Discovery service
@@ -178,6 +206,9 @@ class CoordinatorServer:
         self.app.get("/api/jobs", dependencies=[Depends(coordinator_auth)])(self._api_list_jobs)
         self.app.get("/api/jobs/{job_id}", dependencies=[Depends(coordinator_auth)])(self._api_get_job)
         self.app.patch("/api/jobs/{job_id}", dependencies=[Depends(coordinator_auth)])(self._api_update_job)
+        self.app.delete("/api/jobs/{job_id}", dependencies=[Depends(coordinator_auth)])(self._api_delete_job)
+        self.app.post("/api/jobs/{job_id}/move", dependencies=[Depends(coordinator_auth)])(self._api_move_job)
+        self.app.get("/api/jobs/{job_id}/frames/{number}/preview", dependencies=[Depends(coordinator_auth)])(self._api_frame_preview)
         self.app.post("/api/jobs/{job_id}/start", dependencies=[Depends(coordinator_auth)])(self._api_start_job)
         self.app.post("/api/jobs/{job_id}/pause", dependencies=[Depends(coordinator_auth)])(self._api_pause_job)
         self.app.post("/api/jobs/{job_id}/resume", dependencies=[Depends(coordinator_auth)])(self._api_resume_job)
@@ -252,17 +283,20 @@ class CoordinatorServer:
                     blend_file=row["blend_file_path"] or row["packed_file_path"] or Path("missing.blend"),
                     packed_file=row["packed_file_path"], blend_file_hash=row["blend_file_hash"],
                     frame_start=row["frame_start"], frame_end=row["frame_end"],
-                    status=row["status"], priority=row["priority"] or 5,
+                    status=row["status"], priority=row["priority"] or 5, queue_order=row["queue_order"],
                     created_at=row["created_at"], started_at=row["started_at"],
                     completed_at=row["completed_at"], blender_version=row["blender_version"] or "",
                     output_directory=row["output_dir"] or self._legacy_output_directory(row["id"]),
                     database_metadata=metadata,
                 )
                 by_frame = {}
+                events = []
                 for data in self.database.get_job_tasks(job.id):
                     task = FrameTask(**data, output_file=data["output_file_path"])
                     if task.status in ACTIVE_TASKS:
-                        task.reset()
+                        events.append(f"Frame {task.frame_number} requeued after coordinator restart "
+                                      f"(worker {task.assigned_worker or 'unknown'})")
+                        task.reset(preserve_error=True)
                     elif task.status == TaskStatus.COMPLETED and task.output_file is None:
                         candidate = job.output_directory / f"{task.frame_number:04d}.png"
                         if candidate.is_file():
@@ -279,7 +313,9 @@ class CoordinatorServer:
                 if job.status not in TERMINAL_JOBS and job.packed_file and not job.packed_file.is_file():
                     job.blend_file_hash = None
                 if job.status not in TERMINAL_JOBS or row["status"] != job.status:
-                    self._save_job_to_db(job, replace_tasks=True)
+                    if row["status"] != job.status:
+                        events.append(f"Job {job.status.value}")
+                    self._save_job_to_db(job, replace_tasks=True, events=events)
                 self.jobs[job.id] = job
             except (ValidationError, ValueError, TypeError) as exc:
                 print(f"⚠️  Failed to load job {row['id']}: {exc}")
@@ -292,34 +328,36 @@ class CoordinatorServer:
         directory = Path("output") / job_id
         return directory if directory.is_dir() else Path("output")
 
-    def _save_job_to_db(self, job: RenderJob, tasks=(), *, replace_tasks=False) -> None:
+    def _save_job_to_db(self, job: RenderJob, tasks=(), *, replace_tasks=False, events=()) -> None:
         data = job.model_dump(mode="json", exclude={"tasks"})
         metadata = job.database_metadata | {k: data[k] for k in (
             "requires_gpu", "min_memory_gb", "worker_tags", "depends_on", "scheduled_time",
         )}
         metadata["managed_output"] = job.output_directory.is_relative_to(self._job_dir(job.id))
         data.update(blend_file_path=data["blend_file"], packed_file_path=data["packed_file"],
-                    output_dir=data["output_directory"], metadata=metadata)
+                    output_dir=data["output_directory"], metadata=metadata, queue_order=job.queue_order)
         if replace_tasks:
             tasks = job.tasks
         self.database.save_job_state(data, (
             dict(t.model_dump(mode="json"), job_id=job.id,
                  output_file_path=str(t.output_file) if t.output_file else None)
             for t in tasks
-        ), replace_tasks=replace_tasks)
+        ), replace_tasks=replace_tasks, events=events)
 
-    def _change_job(self, job: RenderJob, *, tasks=None, replace_tasks=False, **changes) -> None:
+    def _change_job(self, job: RenderJob, *, tasks=None, replace_tasks=False, events=(), **changes) -> None:
         """Persist a staged state before exposing it to request handlers."""
         updated = job.model_copy(update=changes)
         if replace_tasks:
             updated.tasks = tasks
-        self._save_job_to_db(updated, tasks or (), replace_tasks=replace_tasks)
+        if updated.status != job.status:
+            events = [*events, f"Job {updated.status.value}"]
+        self._save_job_to_db(updated, tasks or (), replace_tasks=replace_tasks, events=events)
         for key, value in changes.items():
             setattr(job, key, value)
         if replace_tasks:
             job.tasks = tasks
 
-    def _commit_task(self, job: RenderJob, task: FrameTask, updated: FrameTask) -> None:
+    def _commit_task(self, job: RenderJob, task: FrameTask, updated: FrameTask, event: str) -> None:
         status = job.status
         completed_at = job.completed_at
         if updated.status in (TaskStatus.COMPLETED, TaskStatus.FAILED):
@@ -328,7 +366,7 @@ class CoordinatorServer:
                 status = (JobStatus.FAILED if TaskStatus.FAILED in [updated.status, *other]
                           else JobStatus.COMPLETED)
                 completed_at = datetime.now()
-        self._change_job(job, tasks=[updated], status=status, completed_at=completed_at)
+        self._change_job(job, tasks=[updated], events=[event], status=status, completed_at=completed_at)
         for name in FrameTask.model_fields:
             setattr(task, name, getattr(updated, name))
 
@@ -349,6 +387,12 @@ class CoordinatorServer:
             self.database.save_worker(worker_data)
         except Exception as e:
             print(f"⚠️  Error saving worker to database: {e}")
+
+    def _worker_label(self, worker_id: str | None) -> str:
+        worker = self.workers.get(worker_id)
+        if worker and worker.worker_name != worker_id:
+            return f"{worker.worker_name[:128]} ({worker_id[:128]})"
+        return worker_id[:128] if worker_id else "unknown"
 
     async def _health_check_loop(self) -> None:
         """
@@ -449,23 +493,13 @@ class CoordinatorServer:
         self.workers[worker_id] = worker_info
         self._save_worker_to_db(worker_info)
 
-        # Sort jobs by priority (higher priority first)
-        sorted_jobs = sorted(
-            [j for j in self.jobs.values() if j.status == "running"],
-            key=lambda j: j.priority,
-            reverse=True,
-        )
-
         # Count current tasks for this worker
         worker_task_count = 1 if worker_info.current_task_id else 0
 
         # Look for the next pending task across all running jobs (prioritized)
-        for job in sorted_jobs:
-            if job.id in self._preparing_jobs:
-                continue
+        candidates = self._assignment_candidates()
+        for job in candidates:
             task = job.get_next_task()
-            if not task:
-                continue
 
             # Check resource limits
             can_accept, reason = self.resource_manager.can_worker_accept_task(
@@ -505,7 +539,7 @@ class CoordinatorServer:
 
             if selected_worker == worker_id:
                 # Legacy jobs may not have a hash persisted yet. Prepare once,
-                # outside the event loop, and let the next poll claim the frame.
+                # outside the event loop, then check the original queue and lease.
                 if not job.blend_file_hash:
                     self._preparing_jobs.add(job.id)
                     try:
@@ -520,14 +554,15 @@ class CoordinatorServer:
                                          packed_file=job.packed_file if scene == job.packed_file else None)
                     finally:
                         self._preparing_jobs.discard(job.id)
-                    if (job.status != JobStatus.RUNNING or worker_info.current_task_id
-                            or self.workers.get(worker_id) is not worker_info
-                            or task not in job.tasks or task.status != TaskStatus.PENDING):
-                        continue
+                    if ([item.id for item in self._assignment_candidates()] != [item.id for item in candidates]
+                            or worker_info.current_task_id or self.workers.get(worker_id) is not worker_info
+                            or not any(item is task for item in job.tasks) or task.status != TaskStatus.PENDING):
+                        raise HTTPException(status_code=204)
                 updated = task.model_copy()
                 updated.assign_to(worker_id)
                 updated.start_rendering()
-                self._commit_task(job, task, updated)
+                self._commit_task(job, task, updated,
+                                  f"Frame {task.frame_number} assigned to worker {self._worker_label(worker_id)}")
                 self.workers[worker_id].current_task_id = task.id
                 self._save_worker_to_db(worker_info)
                 self.scheduler.record_assignment(worker_id)
@@ -573,6 +608,8 @@ class CoordinatorServer:
                 await asyncio.to_thread(self._stage_png, output.file, partial)
             except (ValueError, zlib.error):
                 raise HTTPException(status_code=422, detail="Result is not a valid PNG")
+            if self.jobs.get(job.id) is not job:
+                raise HTTPException(status_code=404, detail="Task not found")
             self._check_task_assignment(task, assignment, allow_completed=True)
             if task.status == TaskStatus.COMPLETED:
                 return {"status": "success"}
@@ -585,7 +622,9 @@ class CoordinatorServer:
             updated.render_time_seconds = duration
             updated.error_message = None
             try:
-                self._commit_task(job, task, updated)
+                self._commit_task(job, task, updated,
+                                  f"Frame {task.frame_number} completed by worker "
+                                  f"{self._worker_label(task.assigned_worker)} in {duration:g}s")
             except Exception:
                 output_path.unlink(missing_ok=True)
                 raise
@@ -626,7 +665,10 @@ class CoordinatorServer:
         else:
             updated.reset()
             updated.error_message = message
-        self._commit_task(job, task, updated)
+        outcome = "failed (attempt limit reached)" if updated.status == TaskStatus.FAILED else "queued for retry"
+        self._commit_task(job, task, updated,
+                          f"Frame {task.frame_number} {outcome}; worker "
+                          f"{self._worker_label(task.assigned_worker)}: {message}")
         self._release_task_worker(previous)
 
     @staticmethod
@@ -700,7 +742,7 @@ class CoordinatorServer:
         job.blender_version = job.blender_version or version
         job.output_directory = scene_dir / "frames"
         job.create_tasks()
-        self._save_job_to_db(job, replace_tasks=True)
+        self._save_job_to_db(job, replace_tasks=True, events=["Job created"])
         self.jobs[job.id] = job
 
     async def _prepare_scene(self, upload: UploadFile, directory: Path, *, require_pack=False, local_path=None):
@@ -745,19 +787,99 @@ class CoordinatorServer:
 
     async def _api_list_jobs(self) -> list[dict]:
         """API: List all jobs."""
-        return [
-            {
-                "id": job.id,
-                "name": job.name,
-                "status": job.status,
-                "progress": job.progress_percent,
-                "total_frames": job.total_frames,
-                "completed_frames": job.completed_frames,
-                "frame_start": job.frame_start,  # BUG FIX: Missing frame_start
-                "frame_end": job.frame_end,      # BUG FIX: Missing frame_end
-            }
-            for job in self.jobs.values()
+        return [self._job_summary(job) for job in self._ordered_jobs()]
+
+    def _job_summary(self, job: RenderJob) -> dict:
+        active, durations = set(), []
+        completed = failed = issues = 0
+        now = time.time()
+        for task in job.tasks:
+            if task.status == TaskStatus.COMPLETED:
+                completed += 1
+                duration = task.render_time_seconds
+                if duration is not None and duration > 0 and math.isfinite(duration):
+                    durations.append(duration)
+            else:
+                issues += bool(task.error_message) or task.status == TaskStatus.FAILED
+                failed += task.status == TaskStatus.FAILED
+                if task.status in ACTIVE_TASKS:
+                    worker = self.workers.get(task.assigned_worker)
+                    if worker and worker.current_task_id == task.id and now - worker.last_seen <= WORKER_TIMEOUT:
+                        active.add(worker.worker_id)
+        eta = None
+        if job.status == JobStatus.RUNNING and active and len(durations) >= 3:
+            rate = sum(duration / len(durations) for duration in durations)
+            estimate = rate * (job.total_frames - completed - failed) / len(active)
+            if math.isfinite(estimate):
+                eta = estimate
+        return {
+            "id": job.id, "name": job.name, "status": job.status, "priority": job.priority,
+            "progress": 100 * completed / len(job.tasks) if job.tasks else 0.0,
+            "total_frames": job.total_frames, "completed_frames": completed,
+            "frame_start": job.frame_start, "frame_end": job.frame_end,
+            "eta_seconds": eta, "active_workers": len(active),
+            "failed_frames": failed, "issue_frames": issues,
+        }
+
+    @staticmethod
+    def _queue_slot(job: RenderJob) -> str:
+        return job.queue_order or f"{job.created_at.isoformat()}:{job.id}"
+
+    def _ordered_jobs(self) -> list[RenderJob]:
+        return sorted(self.jobs.values(), key=lambda job: (
+            job.status in TERMINAL_JOBS, -job.priority, self._queue_slot(job),
+        ))
+
+    def _assignment_candidates(self) -> list[RenderJob]:
+        return [job for job in self._ordered_jobs() if job.status == JobStatus.RUNNING
+                and job.id not in self._preparing_jobs and job.get_next_task() is not None]
+
+    async def _api_move_job(self, job_id: str, request: MoveJobRequest) -> dict:
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job.status in TERMINAL_JOBS:
+            raise HTTPException(status_code=409, detail="Only live jobs can be moved")
+        live = [item for item in self._ordered_jobs() if item.status not in TERMINAL_JOBS]
+        target = live.index(job) + (-1 if request.direction == "up" else 1)
+        if not 0 <= target < len(live):
+            return {"moved": False, "priority": job.priority}
+        neighbor = live[target]
+        # Exchange the whole slot, including priority across tiers, so the
+        # clicked pair trades places without disturbing any other queue entry.
+        updates = [
+            (job.id, neighbor.priority, self._queue_slot(neighbor), f"Moved {request.direction} in the queue"),
+            (neighbor.id, job.priority, self._queue_slot(job), f"Swapped queue position with {job.name}"),
         ]
+        self.database.swap_queue_slots(updates)
+        job.priority, job.queue_order = updates[0][1:3]
+        neighbor.priority, neighbor.queue_order = updates[1][1:3]
+        return {"moved": True, "priority": job.priority}
+
+    async def _api_delete_job(self, job_id: str) -> dict:
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        if job.status == JobStatus.RUNNING:
+            raise HTTPException(status_code=409, detail="Pause or cancel this job before deleting it")
+        self._check_not_preparing(job_id)
+        dependent = next((item.id for item in self.jobs.values()
+                          if item is not job and item.status not in TERMINAL_JOBS and job_id in item.depends_on), None)
+        if dependent is None:
+            dependent = next((key for key, dependencies in self._preparing_dependencies.items()
+                              if job_id in dependencies), None)
+        if dependent:
+            raise HTTPException(status_code=409, detail=f"Job is required by live job {dependent}")
+
+        self.database.delete_job(job_id)
+        del self.jobs[job_id]
+        task_ids = {task.id for task in job.tasks}
+        for worker in self.workers.values():
+            if worker.current_task_id in task_ids:
+                worker.current_task_id = None
+        for worker_id in self.resource_manager.worker_limits:
+            self.resource_manager.unreserve_worker(worker_id, job_id)
+        return {"status": "deleted"}
 
     async def _api_get_job(self, job_id: str) -> dict:
         """API: Get job details."""
@@ -765,16 +887,14 @@ class CoordinatorServer:
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
 
-        result = {
-            "id": job.id,
-            "name": job.name,
-            "status": job.status,
-            "progress": job.progress_percent,
-            "total_frames": job.total_frames,
-            "completed_frames": job.completed_frames,
-            "frame_start": job.frame_start,  # BUG FIX: Missing frame_start
-            "frame_end": job.frame_end,      # BUG FIX: Missing frame_end
+        latest = max((t for t in job.tasks if t.status == TaskStatus.COMPLETED), default=None,
+                     key=lambda t: (t.completed_at.timestamp() if t.completed_at else float("-inf"), t.frame_number))
+        return {
+            **self._job_summary(job),
             "output_directory": str(job.output_directory),
+            "completed_at": job.completed_at,
+            "latest_completed_frame": latest.frame_number if latest else None,
+            "events": self.database.get_job_events(job_id),
             "tasks": [
                 {
                     "id": t.id,
@@ -784,11 +904,66 @@ class CoordinatorServer:
                     "failures": t.failures,
                     "error_message": t.error_message,
                     "output_file": str(t.output_file) if t.output_file else None,
+                    "completed_at": t.completed_at,
+                    "render_time_seconds": t.render_time_seconds,
                 }
                 for t in job.tasks
             ],
         }
-        return result
+
+    async def _api_frame_preview(self, job_id: str, number: int) -> StreamingResponse:
+        job = self.jobs.get(job_id)
+        task = next((t for t in job.tasks if t.frame_number == number), None) if job else None
+        if not task or task.status != TaskStatus.COMPLETED or not task.output_file:
+            raise HTTPException(status_code=404, detail="Frame preview not available")
+        path = task.output_file
+        directory = path.parent
+        if (path.name != f"{number:04d}.png" or directory.name != "frames"
+                or self._job_dir(job_id) not in (directory.parent, directory.parent.parent)):
+            raise HTTPException(status_code=404, detail="Frame preview not available")
+        try:
+            reader = await asyncio.to_thread(self._open_preview, path.relative_to(self.config_dir))
+        except (OSError, ValueError, RuntimeError, zlib.error):
+            raise HTTPException(status_code=404, detail="Frame preview not available") from None
+        if (self.jobs.get(job_id) is not job or not any(t is task for t in job.tasks)
+                or task.status != TaskStatus.COMPLETED or task.output_file != path):
+            reader.close()
+            raise HTTPException(status_code=404, detail="Frame preview not available")
+        return PreviewResponse(reader)
+
+    def _open_preview(self, relative: Path):
+        if ".." in relative.parts:
+            raise ValueError("Invalid preview path")
+        root = self.config_dir.resolve(strict=True)
+        if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            # Walk beneath the trusted config directory without following links,
+            # and stream the same descriptor we validated, not a reopened path.
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            parent = os.open(root, flags)
+            try:
+                for part in relative.parts[:-1]:
+                    child = os.open(part, flags, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            finally:
+                os.close(parent)
+            reader = os.fdopen(fd, "rb")
+        else:
+            path = root / relative
+            if path.resolve(strict=True) != path or not path.is_file():
+                raise ValueError("Invalid preview path")
+            reader = path.open("rb")
+        try:
+            info = os.fstat(reader.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_RESULT_BYTES:
+                raise ValueError("Invalid preview file")
+            self._verify_png(reader)
+            reader.seek(0)
+            return reader
+        except BaseException:
+            reader.close()
+            raise
 
     async def _api_start_job(self, job_id: str) -> dict:
         """API: Start a job."""
@@ -835,13 +1010,16 @@ class CoordinatorServer:
         replacements = []
         for task in active:
             updated = task.model_copy()
-            updated.reset()
+            updated.reset(preserve_error=True)
             replacements.append(updated)
         self._change_job(job, status=status, tasks=replacements,
+                         events=[f"Frame {task.frame_number} assignment to worker "
+                                 f"{self._worker_label(task.assigned_worker)} released: job {status.value}"
+                                 for task in active],
                          completed_at=datetime.now() if status == JobStatus.CANCELLED else None)
         for task in active:
             self._release_task_worker(task)
-            task.reset()
+            task.reset(preserve_error=True)
 
     async def _api_pause_job(self, job_id: str) -> dict:
         """API: Pause a job."""
@@ -891,14 +1069,14 @@ class CoordinatorServer:
         return {"status": "success", "paused_count": paused_count}
 
     async def _api_update_job(self, job_id: str, request: UpdateJobRequest) -> dict:
-        """API: Update job properties (frame range)."""
+        """API: Update job properties."""
         job = self.jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         self._check_not_preparing(job_id)
 
         # Check if job is in a state that allows updates
-        if job.status in ["running"]:
+        if job.status == JobStatus.RUNNING and (request.start_frame is not None or request.end_frame is not None):
             raise HTTPException(
                 status_code=400,
                 detail="Cannot update job while it is running. Pause the job first."
@@ -914,7 +1092,15 @@ class CoordinatorServer:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+        changes = {key: value for key in ("name", "priority")
+                   if (value := getattr(request, key)) is not None and value != getattr(job, key)}
+        events = []
+        if "name" in changes:
+            events.append(f"Job renamed to {changes['name']}")
+        if "priority" in changes:
+            events.append(f"Priority changed from {job.priority} to {changes['priority']}")
         if (new_start, new_end) != (job.frame_start, job.frame_end):
+            events.append(f"Frame range changed to {new_start}–{new_end}")
             previous = job.tasks
             completed = {t.frame_number: t for t in previous if t.status == TaskStatus.COMPLETED}
             tasks = [completed.get(n) or FrameTask(frame_number=n)
@@ -928,21 +1114,14 @@ class CoordinatorServer:
                 output_directory = self._job_dir(job.id) / "frames"
             self._change_job(job, tasks=tasks, replace_tasks=True, frame_start=new_start,
                              frame_end=new_end, status=status, completed_at=ended,
-                             output_directory=output_directory)
+                             output_directory=output_directory, events=events, **changes)
             for task in previous:
                 if task.status in ACTIVE_TASKS:
                     self._release_task_worker(task)
+        elif changes:
+            self._change_job(job, events=events, **changes)
 
-        return {
-            "id": job.id,
-            "name": job.name,
-            "status": job.status,
-            "progress": job.progress_percent,
-            "total_frames": job.total_frames,
-            "completed_frames": job.completed_frames,
-            "frame_start": job.frame_start,
-            "frame_end": job.frame_end,
-        }
+        return self._job_summary(job)
 
     async def _api_reload_blend(
         self,
@@ -966,7 +1145,7 @@ class CoordinatorServer:
             self._change_job(job, tasks=tasks, replace_tasks=True, blend_file=source,
                              packed_file=packed, blender_version=version, blend_file_hash=digest,
                              status=JobStatus.PENDING, output_directory=directory / "frames",
-                             started_at=None, completed_at=None)
+                             started_at=None, completed_at=None, events=["Blend scene replaced"])
             for task in previous:
                 if task.status in ACTIVE_TASKS:
                     self._release_task_worker(task)
@@ -1113,7 +1292,11 @@ class CoordinatorServer:
             job = JobExporter.create_job_from_config(config, Path("scene.blend"), create_tasks=False)
         except (ValueError, KeyError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=f"Invalid job configuration: {exc}") from exc
-        await self._prepare_new_job(job, blend_file)
+        self._preparing_dependencies[job.id] = job.depends_on
+        try:
+            await self._prepare_new_job(job, blend_file)
+        finally:
+            self._preparing_dependencies.pop(job.id, None)
         return {"job_id": job.id, "status": "imported"}
 
     # ========== Resource Management Endpoints ==========
@@ -1226,7 +1409,7 @@ class CoordinatorServer:
     def _stage_png(cls, reader, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x+b") as target:
-            cls._copy_bounded(reader, target, 256 * 1024 * 1024)
+            cls._copy_bounded(reader, target, MAX_RESULT_BYTES)
             target.seek(0)
             cls._verify_png(target)
 
