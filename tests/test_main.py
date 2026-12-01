@@ -10,6 +10,40 @@ import pytest
 from werender.main import cmd_coordinator, cmd_info, cmd_render, cmd_worker, main
 
 
+@pytest.mark.parametrize("command", ["render", "coordinator"])
+@pytest.mark.parametrize("value", ["10-1", "1-x", "1-100001", "1048575"])
+def test_invalid_frames_fail_before_blender(command, value, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["werender", command, "--file", str(tmp_path / "x.blend"), "--frames", value])
+    with patch("werender.main.BlenderRenderer") as renderer, patch("werender.main.CoordinatorServer") as server:
+        assert main() == 2
+        assert "--frames" in capsys.readouterr().err
+        renderer.assert_not_called()
+        server.assert_not_called()
+
+
+def test_quickstart_delivers_first_frame(tmp_path, monkeypatch, capsys):
+    import asyncio
+
+    from werender.network.coordinator import CoordinatorServer
+
+    scene = tmp_path / "myproject.blend"
+    scene.write_bytes(b"BLENDER-v400" + bytes(512))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["werender", "coordinator", "--file", str(scene), "--frames", "1-100"])
+    def take_frame(server):
+        assert len(server.jobs) == 1
+        job, = server.jobs.values()
+        assert job.name == scene.name and len(job.tasks) == 100
+        result = asyncio.run(server._api_request_task("worker-test", "Worker", 4, "None", ""))
+        assert result["frame_number"] == 1 and result["job_id"] == job.id
+
+    monkeypatch.setattr(CoordinatorServer, "run", take_frame)
+    # In this test the scene has no real assets; the CLI uses the uncompressed source fallback.
+    with patch("werender.network.coordinator.BlenderRenderer", side_effect=RuntimeError("unavailable")):
+        assert main() == 0
+    assert "Started myproject.blend" in capsys.readouterr().out
+
+
 @pytest.fixture
 def mock_temp_file(tmp_path):
     """Create a temporary .blend file for testing."""

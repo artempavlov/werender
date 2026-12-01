@@ -111,18 +111,14 @@ On your main computer (where your Blender file is):
 werender coordinator --file myproject.blend --frames 1-100
 ```
 
-**Expected Output:**
-```
-✓ Starting WeRender Coordinator...
-✓ API keys generated: ~/.werender/api_keys.json
-✓ Worker API Key: wrk_xxxxxxxxxxxxxxxx
-✓ Coordinator API Key: coord_xxxxxxxxxxxxxxxx
-✓ mDNS service registered: werender-coordinator.local
-✓ Web dashboard: http://localhost:8420
-✓ Coordinator ready and listening for workers...
-```
+This creates and starts one job named `myproject.blend`. The terminal prints its ID,
+frame range, the dashboard address and worker setup instructions. A single number
+(`--frames 5`) renders one frame; `--file` alone defaults to frame 1. To restart
+the coordinator and restore its existing queue **without adding another job**, run
+`werender coordinator` with no file.
 
-The coordinator will print a **Worker API Key** - copy this for the next step.
+Copy the **Worker API Key** from the coordinator terminal for the next step.
+Use the separate `coordinator` entry in `~/.werender/api_keys.json` for the dashboard.
 
 ### Step 3: Start Workers
 

@@ -679,19 +679,30 @@ class CoordinatorServer:
         await self._prepare_new_job(job, file)
         return {"job_id": job.id, "status": "pending"}
 
-    async def _prepare_new_job(self, job: RenderJob, upload: UploadFile) -> None:
+    async def start_local_scene(self, path: Path, start: int, end: int) -> RenderJob:
+        """Prepare the CLI scene through the same validation and storage path as an upload."""
+        job = RenderJob(name=path.name, blend_file=path, frame_start=start, frame_end=end)
+        self._check_job_can_run(job)
+        with path.open("rb") as stream:
+            await self._prepare_new_job(job, UploadFile(stream, filename=path.name), local_path=path)
+        await self._api_start_job(job.id)
+        return job
+
+    async def _prepare_new_job(self, job: RenderJob, upload: UploadFile, *, local_path=None) -> None:
         can_accept, reason = await asyncio.to_thread(self.resource_manager.check_disk_space)
         if not can_accept:
             raise HTTPException(status_code=503, detail=f"Cannot accept job: {reason}")
         scene_dir = self._job_dir(job.id) / uuid4().hex
-        job.blend_file, job.packed_file, version, job.blend_file_hash = await self._prepare_scene(upload, scene_dir)
+        job.blend_file, job.packed_file, version, job.blend_file_hash = await self._prepare_scene(
+            upload, scene_dir, **({"local_path": local_path} if local_path else {})
+        )
         job.blender_version = job.blender_version or version
         job.output_directory = scene_dir / "frames"
         job.create_tasks()
         self._save_job_to_db(job, replace_tasks=True)
         self.jobs[job.id] = job
 
-    async def _prepare_scene(self, upload: UploadFile, directory: Path, *, require_pack=False):
+    async def _prepare_scene(self, upload: UploadFile, directory: Path, *, require_pack=False, local_path=None):
         filename = upload.filename or "scene.blend"
         if not filename.lower().endswith(".blend"):
             raise HTTPException(status_code=400, detail="File must be a .blend file")
@@ -710,7 +721,8 @@ class CoordinatorServer:
                 result = None
                 try:
                     renderer = BlenderRenderer()
-                    candidate = renderer.pack_resources(source, output_path=packed)
+                    # Blender resolves //textures relative to the original local project.
+                    candidate = renderer.pack_resources(local_path or source, output_path=packed)
                     if candidate != packed or not packed.is_file():
                         raise RuntimeError("Blender did not create a packed scene")
                     result = packed
@@ -1289,7 +1301,7 @@ class CoordinatorServer:
         print(f"💾 RAM: {self.specs.ram_gb} GB")
         print(f"🎨 Blender: {self.blender_version or 'Not found'}")
         print()
-        print(f"🌐 Server running on http://0.0.0.0:{self.port}")
+        print(f"🌐 Dashboard: http://localhost:{self.port}")
         if not getattr(self, "direct_only", False):
             print("📡 Advertising via mDNS")
         print("🔒 Authentication enabled - workers require API key")

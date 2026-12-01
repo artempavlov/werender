@@ -4,12 +4,27 @@ Main entry point for the CLI application.
 """
 
 import argparse
+import asyncio
+import re
 import sys
 from pathlib import Path
 
+from fastapi import HTTPException
+
 from werender.core.blender import BlenderNotFoundError, BlenderRenderer, BlenderVersionError
+from werender.core.job import validate_frame_range
 from werender.network.coordinator import CoordinatorServer
 from werender.network.worker import WorkerNode
+
+
+def parse_frames(value: str) -> tuple[int, int]:
+    match = re.fullmatch(r"(-?[0-9]+)(?:-(-?[0-9]+))?", value.strip())
+    if not match:
+        raise ValueError("expected a single frame (5) or an inclusive range (1-10)")
+    start = int(match[1])
+    end = int(match[2]) if match[2] is not None else start
+    validate_frame_range(start, end)
+    return start, end
 
 
 def cmd_render(args: argparse.Namespace) -> int:
@@ -17,11 +32,11 @@ def cmd_render(args: argparse.Namespace) -> int:
     print(f"🎬 WeRender - Local Render Test")
     print(f"=" * 50)
 
-    # Parse frame range
-    if "-" in args.frames:
-        start, end = map(int, args.frames.split("-"))
-    else:
-        start = end = int(args.frames)
+    try:
+        start, end = parse_frames(args.frames)
+    except ValueError as exc:
+        print(f"--frames: {exc}", file=sys.stderr)
+        return 2
 
     blend_file = Path(args.file)
     output_dir = Path(args.output)
@@ -68,7 +83,25 @@ def cmd_render(args: argparse.Namespace) -> int:
 
 def cmd_coordinator(args: argparse.Namespace) -> int:
     """Start the coordinator server."""
+    if args.frames is not None and not args.file:
+        print("--frames requires --file", file=sys.stderr)
+        return 2
+    try:
+        frames = parse_frames(args.frames if args.frames is not None else "1")
+    except ValueError as exc:
+        print(f"--frames: {exc}", file=sys.stderr)
+        return 2
+    if args.file and not Path(args.file).is_file():
+        print(f"File not found: {args.file}", file=sys.stderr)
+        return 1
     coordinator = CoordinatorServer(port=args.port)
+    if args.file:
+        try:
+            job = asyncio.run(coordinator.start_local_scene(Path(args.file), *frames))
+        except (OSError, HTTPException) as exc:
+            print(f"Could not start job: {exc}", file=sys.stderr)
+            return 1
+        print(f"Started {job.name} ({job.id}), frames {frames[0]}–{frames[1]}")
     coordinator.run()
     return 0
 
