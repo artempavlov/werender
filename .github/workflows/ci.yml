@@ -54,23 +54,18 @@ jobs:
           cd "$RUNNER_TEMP"
           werender --help
           python - <<'PY'
+          import os
           from importlib.resources import files
+          from pathlib import Path
 
           package = files('werender')
-          for path in (
-              'dashboard/index.html',
-              'dashboard/app.js',
-              'dashboard/studio.css',
-              'dashboard/assets/app.bundle.js',
-              'dashboard/assets/vendor.css',
-              'dashboard/assets/bootstrap-icons.woff',
-              'dashboard/assets/bootstrap-icons.woff2',
-              'dashboard/assets/LICENSE-bootstrap.txt',
-              'dashboard/assets/LICENSE-bootstrap-icons.txt',
-              'dashboard/assets/LICENSE-react.txt',
-              'dashboard/assets/LICENSE-react-dom.txt',
-              'dashboard/assets/LICENSE-scheduler.txt',
-              'addons/werender_submitter.py',
-          ):
-              assert package.joinpath(*path.split('/')).is_file(), path
+          source = Path(os.environ['GITHUB_WORKSPACE']) / 'src/werender/dashboard'
+          sdist = Path(os.environ['RUNNER_TEMP']) / 'werender-source/src/werender/dashboard'
+          for file in source.rglob('*'):
+              if file.is_file():
+                  path = file.relative_to(source)
+                  expected = file.read_bytes()
+                  assert (sdist / path).read_bytes() == expected, ('sdist', path)
+                  assert package.joinpath('dashboard', *path.parts).read_bytes() == expected, ('wheel', path)
+          assert package.joinpath('addons', 'werender_submitter.py').is_file()
           PY
