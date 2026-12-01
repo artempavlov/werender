@@ -86,10 +86,8 @@ WeRender handles failures gracefully:
 - **Large Projects**: Projects >10GB may experience slower initial sync times (optimization planned for v0.3.0).
 
 **Upcoming Features** (Roadmap):
-- Enhanced dashboard UI with per-frame progress visualization
 - Performance metrics and benchmarking tools
 - Cloud worker support (AWS, GCP, Azure)
-- Priority queuing for multiple concurrent jobs
 - GPU/CPU selection per worker
 - Mobile app for monitoring
 
@@ -185,10 +183,11 @@ Workers using mDNS discovery can cache add-on ZIPs from the coordinator.
 WeRender does not install or enable those add-ons in Blender. Install any
 required add-ons in the Blender environment on each worker.
 
-You'll see:
-- Connected workers with their CPU/RAM usage
-- Job progress (frames completed, remaining, failed)
-- Job and worker status refreshed automatically
+The queue shows progress, priority, estimated time remaining when available,
+and connected workers. Reorder, rename, pause or remove jobs from the list.
+Open a job for its frame map, rendered previews, errors and recent events.
+The dashboard is served by the coordinator, including scripts, styles and icons;
+the browser does not need internet access.
 
 ### Demo Project
 

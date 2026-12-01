@@ -7,12 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- LAN-ready dashboard with local assets, worker onboarding and read-only status during reconnection.
+- Queue filtering, renaming, persistent ordering, priority changes and removal without deleting output files.
+- Per-frame diagnostics and PNG previews, render-time estimates and a persistent job journal.
+
+### Fixed
+
+- The quick-start coordinator command now prepares and starts the named scene. Both CLI render modes reject invalid frame ranges before launching Blender.
+- POSIX workers reuse verified, unchanged cache entries instead of hashing a whole scene for every frame. Other filesystems retain hash verification when reliable change metadata is unavailable.
+- mDNS registration and shutdown no longer block the coordinator or worker event loop.
+
 ### Planned
 
-- Enhanced dashboard UI with per-frame progress visualization
 - Performance metrics and benchmarking tools
 - Cloud worker support (AWS, GCP, Azure)
-- Priority queuing for multiple concurrent jobs
 - GPU/CPU selection per worker
 - Mobile app for monitoring
 

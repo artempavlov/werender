@@ -29,11 +29,16 @@ See the [Security Guide](../security/SECURITY_GUIDE.md) for setup details.
 
 | Method   | Endpoint                   | Description               |
 | -------- | -------------------------- | ------------------------- |
-| `GET`    | `/api/jobs`                | List all jobs             |
+| `GET`    | `/api/jobs`                | List jobs in queue order, with priority, worker count, frame failures and ETA |
 | `POST`   | `/api/jobs/create`         | Create a job with multipart fields `file`, `name` (optional), `frame_start`, and `frame_end` |
-| `GET`    | `/api/jobs/{job_id}`       | Get job details           |
+| `GET`    | `/api/jobs/{job_id}`       | Get job details, per-frame diagnostics and recent events (newest first) |
+| `PATCH`  | `/api/jobs/{job_id}`       | Rename or change priority (1–10), including while running |
+| `POST`   | `/api/jobs/{job_id}/move`  | Move one place in the active queue: `{"direction":"up"}` or `{"direction":"down"}` |
+| `DELETE` | `/api/jobs/{job_id}`       | Remove a non-running job and its history; keep scene and output files |
+| `GET`    | `/api/jobs/{job_id}/frames/{number}/preview` | Return the completed PNG; requires the coordinator key |
 | `POST`   | `/api/jobs/{job_id}/start` | Start a job               |
 | `POST`   | `/api/jobs/{job_id}/pause` | Pause a job               |
+| `POST`   | `/api/jobs/{job_id}/resume` | Resume a paused job      |
 | `POST`   | `/api/jobs/{job_id}/cancel` | Cancel a job             |
 | `GET`    | `/api/jobs/{job_id}/blend` | Download blend file (auth required) |
 

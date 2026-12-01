@@ -38,13 +38,16 @@ The Coordinator will start a web dashboard at `http://localhost:8420`.
 
 ### 2. Start Workers (Other Computers)
 
-On your other laptops or desktops, simply run:
+On each worker, set `WERENDER_API_KEY` to the **worker** key printed by the
+coordinator. Then start the worker (same private LAN, with Blender on `PATH`):
 
 ```bash
+export WERENDER_API_KEY="your-worker-key"
 werender worker
 ```
 
-That's it! The worker will:
+In PowerShell use `$env:WERENDER_API_KEY = 'your-worker-key'` instead of `export`.
+The worker will:
 
 1. Automatically look for the Coordinator on the network.
 2. Connect and register itself.
@@ -61,11 +64,27 @@ The dashboard keeps the key in memory until you reload or close the page. Select
 **Forget key** to clear it without reloading. If your authenticated proxy injects
 the key, leave the field blank. Use HTTPS outside localhost or a trusted private network.
 
-### Features
+### Manage the queue
 
-- **Overview**: See active workers, CPU/RAM usage, and overall progress.
-- **Jobs**: Upload new `.blend` files or restart previous jobs.
-- **Workers**: View detailed stats of every connected node.
+- Upload a `.blend` file, check its frame range, then start the job. Use the arrows
+  on a queue row to move a project and the priority selector to change its priority.
+  Open the **…** menu to rename the job, edit its frame range or replace the scene.
+  Reordering changes which eligible job gets the next frame assignment; frames
+  already rendering continue.
+  When two jobs cross priority levels they exchange priorities as well as positions.
+- Use the queue filters to find running jobs, problems or finished renders. Open
+  a job to see its frame map and journal (the 100 most recent events). Select a frame to see its worker,
+  failure count and any error. Select a completed frame to preview its PNG.
+- The time remaining is an estimate based on completed frames and workers
+  currently rendering the job. The estimate needs at least three timed frames.
+- To remove a running job, pause or cancel it first, then choose **… → Delete job**
+  and confirm. A job required by another unfinished job cannot be removed.
+  Deleting removes the queue entry and its history; the scene and rendered files
+  remain on the coordinator's disk. In **Job details**, note **Output on coordinator** before
+  removing the job if you need the results later.
+- With a temporary connection failure the last known queue stays visible with
+  its update time. Changes become available again after reconnection. No public
+  CDN or internet access is needed to open the installed dashboard on your LAN.
 
 ### Submit from Blender
 
