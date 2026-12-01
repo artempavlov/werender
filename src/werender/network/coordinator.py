@@ -892,7 +892,7 @@ class CoordinatorServer:
         return {
             **self._job_summary(job),
             "output_directory": str(job.output_directory),
-            "completed_at": job.completed_at,
+            "completed_at": job.completed_at.astimezone() if job.completed_at else None,
             "latest_completed_frame": latest.frame_number if latest else None,
             "events": self.database.get_job_events(job_id),
             "tasks": [
@@ -904,7 +904,9 @@ class CoordinatorServer:
                     "failures": t.failures,
                     "error_message": t.error_message,
                     "output_file": str(t.output_file) if t.output_file else None,
-                    "completed_at": t.completed_at,
+                    # Persisted task timestamps are in coordinator local time; browsers
+                    # may run in a different time zone than the render farm.
+                    "completed_at": t.completed_at.astimezone() if t.completed_at else None,
                     "render_time_seconds": t.render_time_seconds,
                 }
                 for t in job.tasks

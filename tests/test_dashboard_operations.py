@@ -2,6 +2,7 @@ import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -87,6 +88,7 @@ async def test_job_metrics_and_event_history_follow_worker_lifecycle(client, ser
     details = (await client.get(url, headers=headers)).json()
     assert details["latest_completed_frame"] == 4
     assert details["tasks"][1]["completed_at"] and details["tasks"][1]["render_time_seconds"] == 1.2
+    assert datetime.fromisoformat(details["tasks"][1]["completed_at"].replace("Z", "+00:00")).utcoffset() is not None
     events = details["events"]
     assert [event["id"] for event in events] == sorted((event["id"] for event in events), reverse=True)
     assert all(event["timestamp"] for event in events)
