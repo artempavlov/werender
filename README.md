@@ -1,5 +1,11 @@
 # WeRender
 
+Workers can set `WERENDER_FRAME_DIR` to an existing writable directory for
+short-lived render output, including an existing RAM-backed directory. Set
+`WERENDER_BLEND_CACHE_DIR` separately to retain verified scene downloads across
+worker restarts. Use a private cache per worker. Both settings are optional;
+when unset, the worker keeps the corresponding files in its temporary workspace.
+
 **Zero-Config Peer-to-Peer Distributed Render Manager for Blender**
 
 Turn any collection of networked computers into a render farm instantly.

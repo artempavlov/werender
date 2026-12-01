@@ -111,8 +111,13 @@ async def test_full_download_never_publishes_digest_mismatch(protocol_worker, tm
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_during_render_and_assignment_delivery(protocol_worker, monkeypatch):
+async def test_heartbeat_during_render_and_assignment_delivery(protocol_worker, monkeypatch, tmp_path):
     worker = protocol_worker
+    frame_root = tmp_path / "separate-frame-spool"
+    frame_root.mkdir()
+    blend_root = tmp_path / "persistent-blend-cache"
+    monkeypatch.setenv("WERENDER_FRAME_DIR", str(frame_root))
+    monkeypatch.setenv("WERENDER_BLEND_CACHE_DIR", str(blend_root))
     monkeypatch.setattr("werender.network.worker.HEARTBEAT_INTERVAL", 0.01)
     assignment = "2026-01-01T00:00:00"
     heartbeats = []
@@ -140,6 +145,8 @@ async def test_heartbeat_during_render_and_assignment_delivery(protocol_worker, 
         return httpx.Response(200)
 
     def render(file, frame, directory, *, output_format, render_settings):
+        assert file.parent == blend_root
+        assert directory.parent == frame_root
         assert file.read_bytes() == DATA
         assert output_format == "EXR" and render_settings == {"samples": 8}
         rendering.set()
@@ -155,6 +162,8 @@ async def test_heartbeat_during_render_and_assignment_delivery(protocol_worker, 
     assert heartbeat_during_render.is_set()
     assert len(uploads) == 1 and assignment.encode() in uploads[0] and b"fresh output" in uploads[0]
     assert not list(worker.temp_dir.glob("frame-*"))
+    assert not list(frame_root.iterdir())
+    assert (blend_root / f"{hashlib.sha256(DATA).hexdigest()}.blend").read_bytes() == DATA
 
 
 @pytest.mark.asyncio
