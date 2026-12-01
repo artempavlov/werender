@@ -146,3 +146,6 @@ test_output.txt
 RELEASE_NOTES.md
 .tmp/
 .slim/deepwork/
+
+# Dashboard build dependencies
+node_modules/

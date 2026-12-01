@@ -1,0 +1,4 @@
+# Keep generated frontend text byte-for-byte identical across checkouts.
+/src/werender/dashboard/assets/*.js text eol=lf
+/src/werender/dashboard/assets/*.css text eol=lf
+/src/werender/dashboard/assets/*.txt text eol=lf

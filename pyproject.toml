@@ -61,7 +61,19 @@ exclude = ["**/__pycache__/", "**/*.py[cod]", "**/.env", "**/api_keys.json"]
 packages = ["src/werender"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/werender/**", "docs/**", "README.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md"]
+include = [
+    "src/werender/**",
+    "frontend/build.mjs",
+    "frontend/react-globals.mjs",
+    "frontend/vendor.css",
+    "frontend/package.json",
+    "frontend/package-lock.json",
+    "docs/**",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+]
 
 [tool.ruff]
 line-length = 100

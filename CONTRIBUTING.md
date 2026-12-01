@@ -50,6 +50,25 @@ ruff check .
 ruff check --fix .
 ```
 
+### Dashboard frontend
+
+The dashboard uses the checked-in files in `src/werender/dashboard/assets/`.
+Python installation and dashboard use do not require Node.js or CDN access.
+
+Edit `src/werender/dashboard/app.js` for React/JSX changes and `studio.css` in
+the same directory for dashboard styling. To rebuild the bundle, use Node.js
+22 or newer and run these commands from the repository root:
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+npm --prefix frontend run check
+```
+
+`npm ci` installs the locked build dependencies and may need registry access.
+The build and check use only local files after installation. Include any changed
+generated assets in your pull request; do not edit them by hand.
+
 ## Pull Request Guidelines
 
 - Keep PRs focused on a single change
