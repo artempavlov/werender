@@ -25,6 +25,17 @@ def test_get_system_specs_gpu_success(mock_run):
     assert specs.gpu_vram_gb == 10.0
 
 @patch("subprocess.run")
+def test_get_system_specs_reports_all_gpus(mock_run):
+    mock_run.return_value = MagicMock(
+        returncode=0,
+        stdout="NVIDIA GeForce GTX 960, 4096\nNVIDIA P102-100, 10240\n",
+    )
+
+    specs = get_system_specs()
+    assert specs.gpu_name == "NVIDIA GeForce GTX 960, NVIDIA P102-100"
+    assert specs.gpu_vram_gb == 4.0
+
+@patch("subprocess.run")
 def test_get_system_specs_gpu_failure(mock_run):
     """Test GPU detection failure/missing."""
     # Mock failed execution

@@ -26,10 +26,10 @@ class SystemSpecs:
     """Total RAM in gigabytes."""
 
     gpu_name: Optional[str] = None
-    """GPU name if available."""
+    """Comma-separated GPU names, if available."""
 
     gpu_vram_gb: Optional[float] = None
-    """GPU VRAM in gigabytes if available."""
+    """First GPU's VRAM in gigabytes, if available."""
 
 
 @dataclass
@@ -62,7 +62,7 @@ def get_system_specs() -> SystemSpecs:
     cpu_threads = psutil.cpu_count(logical=True) or 1
     memory = psutil.virtual_memory()
 
-    # Try to detect GPU (Windows only for now)
+    # Detect NVIDIA GPUs visible to this process.
     gpu_name = None
     gpu_vram = None
 
@@ -77,10 +77,12 @@ def get_system_specs() -> SystemSpecs:
             timeout=5,
         )
         if result.returncode == 0:
-            parts = result.stdout.strip().split(", ")
-            if len(parts) >= 2:
-                gpu_name = parts[0]
-                gpu_vram = float(parts[1]) / 1024  # Convert MB to GB
+            gpu_rows = [row.rsplit(",", 1) for row in result.stdout.splitlines() if row.strip()]
+            if gpu_rows:
+                gpu_name = ", ".join(row[0].strip() for row in gpu_rows)
+                first_gpu = gpu_rows[0]
+                if len(first_gpu) == 2 and first_gpu[1].strip().isdigit():
+                    gpu_vram = int(first_gpu[1]) / 1024
     except Exception as e:
         logger.debug(f"GPU detection failed: {e}")
 

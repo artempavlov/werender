@@ -1,0 +1,8 @@
+services:
+  worker:
+    image: werender:worker-gpus-1
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    command: [/app/venv/bin/werender, worker, --name, server]
+    devices: !override ['nvidia.com/gpu=all']

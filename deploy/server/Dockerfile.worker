@@ -1,0 +1,2 @@
+FROM werender:worker-stats-2effda9
+COPY src/werender/utils/system.py /app/venv/lib/python3.12/site-packages/werender/utils/system.py
